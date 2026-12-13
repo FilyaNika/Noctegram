@@ -1,0 +1,71 @@
+name: APK
+on: workflow_dispatch
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - name: Освободить место
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+      - name: Скачать Telegram
+        run: |
+          git clone --recursive https://github.com/DrKLO/Telegram.git tg
+          git -C tg checkout "${TG_REF:-master}"
+          git -C tg submodule update --init --recursive
+          git -C tg rev-parse HEAD | tee upstream.txt
+        env:
+          TG_REF: ${{ vars.TG_REF }}
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: 21}
+      - name: Android SDK и NDK
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" "ndk;27.2.12479018" "cmake;3.22.1" > /dev/null
+      - name: Наложить Noctegram
+        run: pip install pillow && python3 patch/apply.py tg
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+      - name: Сборка
+        working-directory: tg
+        run: |
+          printf '\norg.gradle.jvmargs=-Xmx6g\n' >> gradle.properties
+          chmod +x gradlew
+          ./gradlew :TMessagesProj_App:assembleAfatRelease --stacktrace || { ./gradlew :TMessagesProj_App:tasks --all | grep -i assemble; exit 1; }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: noctegram-apk
+          path: |
+            tg/TMessagesProj_App/build/outputs/apk/**/*.apk
+            upstream.txt
+  smoke:
+    name: Установка и запуск в эмуляторе
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with: {name: noctegram-apk, path: out}
+      - name: Включить KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          script: |
+            adb install "$(find out -name '*.apk' | head -1)"
+            adb logcat -c
+            adb shell monkey -p app.noctegram.messenger -c android.intent.category.LAUNCHER 1
+            sleep 30
+            adb exec-out screencap -p > screen.png
+            adb logcat -d > logcat.txt
+            adb shell pidof app.noctegram.messenger
+            ! grep -q "Process: app.noctegram.messenger" logcat.txt
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-result
+          path: |
+            screen.png
+            logcat.txt
